@@ -1,0 +1,23 @@
+node_modules
+dist
+server/data
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Local logs
+*.log
+npm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Exclude nested duplicate project
+/ludoverse/
+
+# Dependencies and build output
+node_modules/
+dist/
