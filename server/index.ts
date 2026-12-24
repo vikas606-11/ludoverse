@@ -1,136 +1,179 @@
 import express from 'express';
-import cors from 'cors';
-import http from 'http';
-import path from 'path';
-import fs from 'fs';
-import { randomBytes } from 'crypto';
+import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
 import { Server, Socket } from 'socket.io';
-import { createGame, reduce } from '../shared/engine';
-import { aiAction } from '../shared/ai';
-import { COLORS } from '../shared/config';
-import type { Action, GameState } from '../shared/types';
+import { config } from './config';
+import { MatchService } from './services/match-service';
+import { DynamoMatchRepository } from './repositories/dynamodb-match-repository';
+import { FileMatchRepository } from './repositories/file-match-repository';
+import { DynamoRoomRepository } from './repositories/dynamodb-room-repository';
+import { MemoryRoomRepository, type Room } from './repositories/room-repository';
+import { RoomService, RoomError, publicSnapshot, toBinding, validAction, type Binding } from './services/room-service';
 
-interface Seat { id: string; name: string; token: string; socketId: string | null }
-interface Room { code: string; seats: Seat[]; game: GameState | null; timer?: NodeJS.Timeout; touched: number }
 type Ack = (r: Record<string, unknown>) => void;
-
-const PORT = Number(process.env.PORT ?? 3001);
 const app = express();
-app.use(cors());
+app.disable('x-powered-by');
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: '*' } });
-const rooms = new Map<string, Room>();
-
-// ---- tiny JSON "database" for match history (swap for PostgreSQL/Supabase in db.ts-style adapter)
-const DATA = path.join(process.cwd(), 'server', 'data');
-const MATCHES = path.join(DATA, 'matches.json');
-function readMatches(): unknown[] { try { return JSON.parse(fs.readFileSync(MATCHES, 'utf8')); } catch { return []; } }
-function saveMatch(room: Room) {
+const io = new Server(server, { maxHttpBufferSize: 8192, transports: ['websocket'],
+  allowRequest: (req, cb) => {
+    // Browser clients are same-origin (Vite proxies in development). Native clients may omit Origin.
+    const origin = req.headers.origin;
+    let allowed = !origin;
+    if (origin) {
+      try { allowed = config.allowedOrigin ? origin === config.allowedOrigin : new URL(origin).host === req.headers.host; }
+      catch { allowed = false; }
+    }
+    cb(null, allowed);
+  },
+});
+if (!!config.roomTable !== !!config.matchTable) throw new Error('ROOM_TABLE and MATCH_TABLE must be configured together');
+const matches = config.matchTable
+  ? new DynamoMatchRepository(config.matchTable, config.region, undefined, config.dynamoEndpoint)
+  : new FileMatchRepository(config.dataDir, config.matchHistoryLimit);
+const persistent = config.roomTable ? new DynamoRoomRepository(config.roomTable, config.matchTable, config.region, config.dynamoEndpoint) : undefined;
+const rooms = new RoomService(persistent ?? new MemoryRoomRepository(matches));
+const matchService = new MatchService(matches);
+const bindings = new Map<string, Binding>();
+const lastSent = new Map<string, { version: number; signature: string }>();
+let draining = false;
+let syncing = false;
+let actions = 0, rejected = 0, syncErrors = 0, inFlight = 0;
+let dependencyReady = !persistent;
+let cachedHistory: { until: number; data: Awaited<ReturnType<MatchService["recent"]>> } | undefined;
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'DENY');
+  next();
+});
+app.get('/health', (_req, res) => res.status(draining ? 503 : 200).json({
+  status: draining ? 'draining' : 'ok', storage: persistent ? 'dynamodb' : 'memory',
+  uptime: Math.round(process.uptime()), connections: io.engine.clientsCount }));
+app.get('/ready', (_req, res) => res.status(dependencyReady && !draining ? 200 : 503).json({ ready: dependencyReady && !draining }));
+app.get('/api/matches', async (_req, res) => {
   try {
-    const g = room.game!; fs.mkdirSync(DATA, { recursive: true });
-    const all = readMatches();
-    all.push({ code: room.code, at: new Date().toISOString(), winner: g.players.find((p) => p.id === g.winner)?.name, turns: g.turnCount,
-      players: g.players.map((p) => ({ name: p.name, color: p.color, home: p.tokens.filter((t) => t === 56).length, captures: p.captures })) });
-    fs.writeFileSync(MATCHES, JSON.stringify(all.slice(-500), null, 2));
-  } catch (e) { console.error('saveMatch failed', e); }
-}
-app.get('/api/matches', (_req, res) => res.json(readMatches().slice(-20).reverse()));
-
+    if (!cachedHistory || cachedHistory.until < Date.now()) cachedHistory = { until: Date.now() + 2000, data: await matchService.recent(20) };
+    res.set('Cache-Control', 'no-store').json(cachedHistory.data);
+  }
+  catch (e) { console.error('History unavailable', e); res.status(503).json({ error: 'history unavailable' }); }
+});
 const dist = path.join(process.cwd(), 'dist');
 if (fs.existsSync(dist)) { app.use(express.static(dist)); app.get('*', (_q, r) => r.sendFile(path.join(dist, 'index.html'))); }
 
-// ---- helpers
-const newCode = () => { let c = ''; do { c = Array.from({ length: 5 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 32)]).join(''); } while (rooms.has(c)); return c; };
-const clean = (s: unknown) => String(s ?? '').replace(/[<>]/g, '').trim().slice(0, 16) || 'Player';
-const publicRoom = (r: Room) => ({ code: r.code, started: !!r.game,
-  seats: r.seats.map((s, i) => ({ id: s.id, name: s.name, connected: !!s.socketId, host: i === 0 })) });
-
-function broadcast(r: Room) {
-  r.touched = Date.now();
-  io.to(r.code).emit('room:update', publicRoom(r));
-  if (r.game) io.to(r.code).emit('game:state', r.game);
-  schedule(r);
+function emitSnapshot(socket: Socket, r: Room) {
+  const b = bindings.get(socket.id);
+  const sent = lastSent.get(socket.id);
+  if (sent && r.version < sent.version && b?.roomId === r.id) return;
+  if (!b || b.roomId !== r.id || !r.seats.some(s => s.id === b.seat && s.connection === b.connection)) {
+    bindings.delete(socket.id); lastSent.delete(socket.id);
+    socket.emit('session:expired', 'Session replaced, removed or expired'); return;
+  }
+  const snapshot = publicSnapshot(r);
+  const signature = JSON.stringify([r.version, snapshot.room.seats.map(s => s.connected)]);
+  if (sent?.signature === signature) return;
+  lastSent.set(socket.id, { version: r.version, signature });
+  socket.emit('room:snapshot', snapshot);
 }
-
-/** If the current player is offline, the computer plays for them so the game never stalls. */
-function schedule(r: Room) {
-  clearTimeout(r.timer);
-  const g = r.game;
-  if (!g || g.phase === 'over') return;
-  const seat = r.seats.find((s) => s.id === g.players[g.turn].id);
-  if (seat && !seat.socketId) r.timer = setTimeout(() => apply(r, aiAction(g)), 600);
+function publish(r: Room) {
+  for (const [id, b] of bindings) if (b.code === r.code) {
+    const s = io.sockets.sockets.get(id); if (s) emitSnapshot(s, r);
+  }
 }
-function apply(r: Room, a: Action, socket?: Socket) {
-  if (!r.game) return;
-  const res = reduce(r.game, a);
-  if (res.error) { socket?.emit('error:msg', res.error); return; }
-  r.game = res.state;
-  if (r.game.phase === 'over') saveMatch(r);
-  broadcast(r);
-}
-const validAction = (a: any): a is Action =>
-  a && (a.type === 'roll' || a.type === 'end' || (a.type === 'move' && Number.isInteger(a.token)) || (a.type === 'pick' && Number.isInteger(a.index)) ||
-    (a.type === 'power' && typeof a.power === 'string' && (a.target === undefined || typeof a.target === 'string') && (a.token === undefined || Number.isInteger(a.token))));
+const codeOf = (v: unknown) => {
+  if (typeof v !== 'string' || !/^[A-HJ-NP-Z2-9]{5}$/.test(v.toUpperCase().trim())) throw new RoomError('Invalid room code');
+  return v.toUpperCase().trim();
+};
+const obj = (v: unknown): Record<string, unknown> => {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new RoomError('Invalid request');
+  return v as Record<string, unknown>;
+};
+function respond(ack: unknown, data: Record<string, unknown>) { if (typeof ack === 'function') (ack as Ack)(data); }
 
-io.on('connection', (socket) => {
-  const bind = (r: Room, s: Seat) => { s.socketId = socket.id; socket.data = { code: r.code, seat: s.id }; socket.join(r.code); };
-  const mine = () => { const r = rooms.get(socket.data?.code); const s = r?.seats.find((x) => x.id === socket.data?.seat); return { r, s }; };
-
-  socket.on('room:create', ({ name }: { name?: string }, ack: Ack) => {
-    const r: Room = { code: newCode(), seats: [], game: null, touched: Date.now() };
-    const s: Seat = { id: 'p0', name: clean(name), token: randomBytes(12).toString('hex'), socketId: null };
-    r.seats.push(s); rooms.set(r.code, r); bind(r, s);
-    ack?.({ ok: true, code: r.code, token: s.token, seat: s.id }); broadcast(r);
-  });
-  socket.on('room:join', ({ code, name }: { code?: string; name?: string }, ack: Ack) => {
-    const r = rooms.get(String(code ?? '').toUpperCase().trim());
-    if (!r) return ack?.({ ok: false, error: 'Room not found' });
-    if (r.game) return ack?.({ ok: false, error: 'Game already started' });
-    if (r.seats.length >= 4) return ack?.({ ok: false, error: 'Room is full' });
-    const s: Seat = { id: 'p' + r.seats.length, name: clean(name), token: randomBytes(12).toString('hex'), socketId: null };
-    r.seats.push(s); bind(r, s);
-    ack?.({ ok: true, code: r.code, token: s.token, seat: s.id }); broadcast(r);
-  });
-  socket.on('room:rejoin', ({ code, token }: { code?: string; token?: string }, ack: Ack) => {
-    const r = rooms.get(String(code ?? ''));
-    const s = r?.seats.find((x) => x.token === token);
-    if (!r || !s) return ack?.({ ok: false, error: 'Session expired' });
-    bind(r, s); ack?.({ ok: true, code: r.code, seat: s.id }); broadcast(r);
-  });
-  socket.on('room:start', () => {
-    const { r, s } = mine();
-    if (!r || !s) return;
-    if (s.id !== 'p0') return socket.emit('error:msg', 'Only the host can start');
-    if (r.game) return;
-    if (r.seats.length < 2) return socket.emit('error:msg', 'Need at least 2 players');
-    r.game = createGame(r.seats.map((x, i) => ({ id: x.id, name: x.name, color: COLORS[i], isAI: false })));
-    broadcast(r);
-  });
-  socket.on('game:action', (a: unknown) => {
-    const { r, s } = mine();
-    if (!r?.game || !s) return;
-    if (!validAction(a)) return socket.emit('error:msg', 'Invalid action');
-    if (r.game.players[r.game.turn].id !== s.id) return socket.emit('error:msg', "It's not your turn");
-    apply(r, a, socket);
-  });
-  const leave = (forget: boolean) => {
-    const { r, s } = mine();
-    if (!r || !s) return;
-    s.socketId = null; socket.leave(r.code); socket.data = {};
-    if (forget && !r.game) {
-      r.seats = r.seats.filter((x) => x !== s).map((x, i) => ({ ...x, id: 'p' + i }));
-      // re-bind remaining sockets to renumbered seats
-      for (const x of r.seats) if (x.socketId) { const sk = io.sockets.sockets.get(x.socketId); if (sk) sk.data = { code: r.code, seat: x.id }; io.to(x.socketId).emit('seat:update', x.id); }
-      if (!r.seats.length) rooms.delete(r.code);
-    }
-    if (rooms.has(r.code)) broadcast(r);
+io.on('connection', socket => {
+  if (draining || io.engine.clientsCount > 1000) { socket.disconnect(true); return; }
+  let busy = false, tokens = 20, refill = Date.now();
+  // Bounded per-connection rate. Edge IP throttling is still recommended for a public launch.
+  const run = async (ack: unknown, fn: () => Promise<Record<string, unknown>>) => {
+    const now = Date.now(); tokens = Math.min(20, tokens + (now - refill) / 200); refill = now;
+    if (tokens < 1 || busy || draining) { respond(ack, { ok: false, error: 'Server busy; retry shortly' }); return; }
+    tokens--; busy = true; inFlight++;
+    try { respond(ack, { ok: true, ...await fn() }); }
+    catch (e) {
+      rejected++;
+      if (!(e instanceof RoomError)) console.error('Room operation failed', e);
+      respond(ack, { ok: false, error: e instanceof RoomError ? e.message : 'Service temporarily unavailable' });
+    } finally { busy = false; inFlight--; }
   };
-  socket.on('room:leave', () => leave(true));
-  socket.on('disconnect', () => leave(false));
+  const mine = () => { const b = bindings.get(socket.id); if (!b) throw new RoomError('Join a room first'); return b; };
+  const unbound = () => { if (bindings.has(socket.id)) throw new RoomError('Leave your current room first'); };
+  const enter = async (result: Awaited<ReturnType<RoomService['create']>> | Awaited<ReturnType<RoomService['rejoin']>>) => {
+    const b = toBinding(result.room, result.seat, socket.id);
+    if (!socket.connected) { await rooms.leave(b, false); throw new RoomError('Connection lost'); }
+    bindings.set(socket.id, b); lastSent.delete(socket.id);
+    publish(result.room);
+    return { code: result.room.code, seat: result.seat.id, roomId: result.room.id,
+      ...('token' in result ? { token: result.token } : {}), snapshot: publicSnapshot(result.room) };
+  };
+  socket.on('room:create', (p, ack) => void run(ack, async () => { unbound(); return enter(await rooms.create(obj(p).name, socket.id)); }));
+  socket.on('room:join', (p, ack) => void run(ack, async () => { unbound(); const x = obj(p); return enter(await rooms.join(codeOf(x.code), x.name, socket.id)); }));
+  socket.on('room:rejoin', (p, ack) => void run(ack, async () => {
+    unbound(); const x = obj(p);
+    if (typeof x.token !== 'string' || !/^[a-f0-9]{64}$/.test(x.token)) throw new RoomError('Session expired');
+    return enter(await rooms.rejoin(codeOf(x.code), x.token, socket.id));
+  }));
+  socket.on('room:start', (_p, ack) => void run(ack, async () => { const r = await rooms.start(mine()); publish(r); return { snapshot: publicSnapshot(r) }; }));
+  socket.on('game:action', (p, ack) => void run(ack, async () => {
+    const x = obj(p); if (!validAction(x.action) || typeof x.revision !== 'number' || !Number.isSafeInteger(x.revision)) throw new RoomError('Invalid action');
+    const r = await rooms.action(mine(), x.action, x.revision); if (r.game?.phase === 'over') cachedHistory = undefined; actions++; publish(r); return { snapshot: publicSnapshot(r) };
+  }));
+  const leave = async (forget: boolean) => {
+    const b = bindings.get(socket.id); bindings.delete(socket.id); lastSent.delete(socket.id);
+    if (b) { const r = await rooms.leave(b, forget); if (r) publish(r); }
+  };
+  socket.on('room:leave', (_p, ack) => void run(ack, async () => { await leave(true); return {}; }));
+  socket.on('disconnect', () => { void leave(false).catch(e => console.error('Disconnect cleanup failed', e)); });
 });
 
-setInterval(() => { // drop abandoned rooms after 15 minutes with nobody connected
-  for (const [c, r] of rooms) if (r.seats.every((s) => !s.socketId) && Date.now() - r.touched > 15 * 60_000) { clearTimeout(r.timer); rooms.delete(c); }
-}, 60_000);
-
-server.listen(PORT, () => console.log(`LudoVerse server on http://localhost:${PORT}`));
+async function poll() {
+  if (syncing || draining) return;
+  syncing = true;
+  try {
+    const groups = new Map<string, Binding[]>();
+    for (const b of bindings.values()) groups.set(b.code, [...(groups.get(b.code) ?? []), b]);
+    // Bound concurrent database calls; no scans, no polling rooms without a connected peer.
+    const jobs = [...groups.entries()];
+    for (let i = 0; i < jobs.length; i += 20) await Promise.all(jobs.slice(i, i + 20).map(async ([code, bs]) => {
+      try {
+        const r = await rooms.get(code);
+        const updated = r && await rooms.tick(r, bs);
+        if (updated) publish(updated);
+        else for (const [id, b] of bindings) if (b.code === code) {
+          bindings.delete(id); lastSent.delete(id); io.sockets.sockets.get(id)?.emit('session:expired', 'Room expired');
+        }
+      } catch (e) { syncErrors++; console.error('Room sync failed', e); }
+    }));
+  } finally { syncing = false; }
+}
+const timer = setInterval(() => void poll(), config.roomPollMs);
+timer.unref();
+const telemetry = setInterval(() => console.log(JSON.stringify({ event: 'metrics', connections: io.engine.clientsCount,
+  localRooms: new Set([...bindings.values()].map(b => b.code)).size, acceptedActions: actions, rejectedActions: rejected, syncErrors, dependencyReady, rssBytes: process.memoryUsage().rss })), 60_000);
+telemetry.unref();
+const probe = setInterval(() => { if (persistent) void persistent.ready().then(() => { dependencyReady = true; }).catch(() => { dependencyReady = false; }); }, 30_000);
+probe.unref();
+async function boot() {
+  if (persistent) { await persistent.ready(); dependencyReady = true; }
+  server.listen(config.port, config.host, () => console.log('LudoVerse listening on ' + config.port));
+}
+void boot().catch(e => { console.error('Startup failed', e); process.exit(1); });
+function shutdown(signal: string) {
+  if (draining) return;
+  draining = true; clearInterval(timer); clearInterval(probe); clearInterval(telemetry); console.log(signal + ': draining');
+  // Stop accepting operations; give current writes a short window before disconnecting.
+  const check = setInterval(() => { if (!inFlight && !syncing) { clearInterval(check); io.close(() => process.exit(0)); } }, 100);
+  check.unref();
+  setTimeout(() => process.exit(0), config.shutdownGraceMs).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

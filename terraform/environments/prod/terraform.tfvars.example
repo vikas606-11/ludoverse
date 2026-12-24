@@ -1,0 +1,13 @@
+region = "ap-south-1"
+budget_email = "you@example.com"
+budget_limit_usd = 20
+# REPLACE the documentation-only address with your own public IP /32.
+allowed_cidrs = ["203.0.113.10/32"]
+allow_http_demo = true
+# For public HTTPS change allow_http_demo to false, configure an issued ACM certificate,
+# domain_name = "play.example.com", certificate_arn = "arn:aws:acm:..."
+# and allowed_cidrs = ["0.0.0.0/0"] if you want worldwide access.
+min_size = 2
+desired_capacity = 2
+max_size = 4
+on_demand_base_capacity = 1

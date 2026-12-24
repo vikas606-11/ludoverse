@@ -12,6 +12,7 @@ export interface Controller {
   error?: string;
   offline?: Record<string, boolean>;
   roomCode?: string;
+  paused?: boolean;
 }
 
 export function useLocalGame(setups: PlayerSetup[]): Controller {
@@ -23,49 +24,78 @@ export function useLocalGame(setups: PlayerSetup[]): Controller {
 }
 
 export interface RoomInfo { code: string; started: boolean; seats: { id: string; name: string; connected: boolean; host: boolean }[] }
-type Ack = { ok: boolean; error?: string; code?: string; token?: string; seat?: string };
-const KEY = 'ludoverse-session';
-const URL = import.meta.env.DEV ? `http://${location.hostname}:3001` : undefined;
+interface Snapshot { roomId: string; version: number; revision: number; room: RoomInfo; game: GameState | null }
+type Ack = { ok: boolean; error?: string; code?: string; token?: string; seat?: string; roomId?: string; snapshot?: Snapshot };
+export const SESSION_KEY = 'ludoverse-session-v2';
 
 export function useOnlineGame() {
   const sock = useRef<Socket>();
+  const latest = useRef<Snapshot | null>(null);
+  const busy = useRef(false);
   const [connected, setConnected] = useState(false);
   const [room, setRoom] = useState<RoomInfo | null>(null);
   const [game, setGame] = useState<GameState | null>(null);
   const [seat, setSeat] = useState<string | null>(null);
   const [error, setError] = useState<string>();
-
+  const clear = () => { latest.current = null; setRoom(null); setGame(null); setSeat(null); sessionStorage.removeItem(SESSION_KEY); };
+  function update(s: Snapshot) {
+    const previous = latest.current;
+    if (previous && (s.roomId !== previous.roomId || s.version < previous.version)) return;
+    latest.current = s; setRoom(s.room);
+    if (!previous || previous.revision !== s.revision) setGame(s.game);
+  }
   useEffect(() => {
-    const s = io(URL as string, { transports: ['websocket', 'polling'] });
+    const s = io({ transports: ['websocket'], reconnection: true });
     sock.current = s;
-    s.on('connect', () => {
-      setConnected(true);
-      const saved = localStorage.getItem(KEY);
-      if (saved) s.emit('room:rejoin', JSON.parse(saved), (r: Ack) => {
-        if (r.ok) setSeat(r.seat!); else localStorage.removeItem(KEY);
+    let active = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const resume = () => {
+      if (!active || !s.connected) return;
+      const saved = sessionStorage.getItem(SESSION_KEY);
+      if (!saved) { setConnected(true); return; }
+      let data: unknown;
+      try { data = JSON.parse(saved); } catch { clear(); setConnected(true); return; }
+      s.timeout(8000).emit('room:rejoin', data, (err: Error | null, r?: Ack) => {
+        if (!active || !s.connected) return;
+        if (err) { s.disconnect(); s.connect(); return; }
+        if (!err && r?.ok && r.snapshot) { update(r.snapshot); setSeat(r.seat!); setError(undefined); setConnected(true); }
+        else if (r?.error?.includes('expired') || r?.error?.includes('not found')) { clear(); setError(r.error); setConnected(true); }
+        else { setError('Reconnecting to your game…'); retry = setTimeout(resume, 2000); }
       });
-    });
-    s.on('disconnect', () => setConnected(false));
-    s.on('room:update', setRoom);
-    s.on('game:state', setGame);
-    s.on('seat:update', setSeat);
-    s.on('error:msg', (m: string) => setError(m));
-    return () => { s.disconnect(); };
+    };
+    s.on('connect', resume);
+    s.on('disconnect', reason => { clearTimeout(retry); setConnected(false); busy.current = false; if (reason === 'io server disconnect' && active) retry = setTimeout(() => s.connect(), 2000); });
+    s.on('room:snapshot', (snapshot: Snapshot) => { if (latest.current) update(snapshot); });
+    s.on('session:expired', (message: string) => { clear(); setError(message); });
+    return () => { active = false; clearTimeout(retry); s.disconnect(); };
   }, []);
 
-  const enter = (ev: string, payload: object) => new Promise<void>((resolve) => {
-    sock.current?.emit(ev, payload, (r: Ack) => {
-      if (r.ok) { localStorage.setItem(KEY, JSON.stringify({ code: r.code, token: r.token })); setSeat(r.seat!); setError(undefined); }
-      else setError(r.error);
-      resolve();
+  const request = (event: string, payload: object, onSuccess?: (r: Ack) => void) => {
+    const s = sock.current;
+    if (!connected || !s?.connected || busy.current) return;
+    busy.current = true;
+    s.timeout(8000).emit(event, payload, (err: Error | null, r?: Ack) => {
+      busy.current = false;
+      if (err || !r) {
+        setError('No acknowledgement. Reconnecting to refresh authoritative state.');
+        s.disconnect(); s.connect(); return;
+      }
+      if (!r.ok) { setError(r.error); return; }
+      setError(undefined);
+      if (r.snapshot) update(r.snapshot);
+      onSuccess?.(r);
     });
+  };
+  const enter = (event: string, payload: object) => request(event, payload, r => {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ code: r.code, token: r.token }));
+    setSeat(r.seat!);
   });
   return {
     connected, room, game, seat, error, clearError: () => setError(undefined),
     create: (name: string) => enter('room:create', { name }),
     join: (code: string, name: string) => enter('room:join', { code, name }),
-    start: () => sock.current?.emit('room:start'),
-    dispatch: (a: Action) => sock.current?.emit('game:action', a),
-    leave: () => { sock.current?.emit('room:leave'); localStorage.removeItem(KEY); setRoom(null); setGame(null); setSeat(null); },
+    start: () => request('room:start', {}),
+    dispatch: (a: Action) => { if (latest.current) request('game:action', { action: a, revision: latest.current.revision }); },
+    leave: () => { if (sock.current?.connected) sock.current.emit('room:leave', {}, () => {}); clear(); },
   };
 }

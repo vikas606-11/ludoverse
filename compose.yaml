@@ -1,0 +1,25 @@
+# Local only, with no AWS account or cloud charges.
+x-game: &game
+  profiles: ["demo"]
+  build: .
+  image: ludoverse:local
+  depends_on: [ddb]
+  restart: on-failure
+  environment:
+    AWS_ACCESS_KEY_ID: local
+    AWS_SECRET_ACCESS_KEY: local
+    AWS_REGION: ap-south-1
+    ROOM_TABLE: ludoverse-local-rooms
+    MATCH_TABLE: ludoverse-local-matches
+    DYNAMODB_ENDPOINT: http://ddb:8000
+services:
+  ddb:
+    image: amazon/dynamodb-local:1.25.1
+    command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb"]
+    ports: ["127.0.0.1:8000:8000"]
+  app-a:
+    <<: *game
+    ports: ["127.0.0.1:3001:3001"]
+  app-b:
+    <<: *game
+    ports: ["127.0.0.1:3002:3001"]

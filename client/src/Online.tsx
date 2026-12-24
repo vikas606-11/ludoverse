@@ -10,14 +10,14 @@ export function Online({ onHome }: { onHome: () => void }) {
 
   if (o.game && o.seat) {
     const offline = Object.fromEntries((o.room?.seats ?? []).map((s) => [s.id, !s.connected]));
-    return <GameView ctl={{ state: o.game, seat: o.seat, dispatch: o.dispatch, error: o.error, offline, roomCode: o.room?.code }}
-      onHome={() => { o.leave(); onHome(); }} />;
+    return <><div role="status" className={o.connected ? "ok online-status" : "err online-status"}>{o.connected ? "Connected · game state synchronized" : "Reconnecting · moves paused"}</div><GameView ctl={{ state: o.game, seat: o.seat, paused: !o.connected, dispatch: o.dispatch, error: o.error, offline, roomCode: o.room?.code }}
+      onHome={() => { o.leave(); onHome(); }} /></>;
   }
   return (
     <div className="screen center-screen">
       <div className="card narrow">
         <h2>🌐 Online multiplayer</h2>
-        <p className={o.connected ? 'ok' : 'err'}>{o.connected ? '● Connected to server' : '● Connecting… (is the server running on port 3001?)'}</p>
+        <p className={o.connected ? 'ok' : 'err'}>{o.connected ? '● Connected to server' : '● Connecting…'}</p>
         {o.error && <p className="err">{o.error}</p>}
         {!o.room ? (
           <>
@@ -33,8 +33,8 @@ export function Online({ onHome }: { onHome: () => void }) {
           <>
             <div className="roomcode">Room code <b>{o.room.code}</b></div>
             <ul className="lobby">{o.room.seats.map((s) => <li key={s.id}>{s.name} {s.host && '👑'} {s.id === o.seat && '(you)'} <span className={s.connected ? 'ok' : 'err'}>●</span></li>)}</ul>
-            {o.seat === 'p0'
-              ? <button className="glow" disabled={o.room.seats.length < 2} onClick={o.start}>Start game ({o.room.seats.length}/4)</button>
+            {o.room.seats.some(s => s.id === o.seat && s.host)
+              ? <button className="glow" disabled={!o.connected || o.room.seats.filter(s => s.connected).length < 2} onClick={o.start}>Start game ({o.room.seats.length}/4)</button>
               : <p>Waiting for the host to start…</p>}
             <button className="ghost" onClick={o.leave}>Leave room</button>
           </>

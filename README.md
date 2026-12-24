@@ -1,34 +1,80 @@
-# LudoVerse – The Power Board
+# LudoVerse 2.0 — The Power Board
 
-Classic 4-token Ludo + an energy/power system. Crypto-secure dice (`crypto.getRandomValues`, rejection sampling), server-authoritative online play, step-by-step animations, Zustand store. React + TypeScript client, Node/Express/Socket.IO server,
-and a pure TypeScript game engine shared by both (so the server validates every move).
+A turn-based Ludo-inspired game with energy and strategic powers, local play, a rule-based AI opponent, and server-authoritative online multiplayer. This edition focuses on surviving the loss of a game server without losing committed game state.
 
-## Run locally
-```bash
-npm install
-npm run dev        # client http://localhost:5173  ·  server http://localhost:3001
+## Start here
+
+- **[AWS Spot/Terraform deployment guide](docs/DEPLOYMENT.md)** — Windows PowerShell first, from setup to teardown.
+- **[Architecture and engineering decisions](docs/ARCHITECTURE.md)** — consistency, recovery and trade-offs.
+- **[Validation report](docs/VALIDATION.md)** — measured results, remaining limitations and release gates.
+
+Requires Node.js 24, npm, and (for container/cloud steps) Docker. No AWS account is required for local development:
+
+```sh
+npm ci
+npm run typecheck
+npm test
+npm run dev
 ```
-Open the client URL. Local multiplayer and Player-vs-Computer need no server; Online needs `npm run dev` (both run together).
-Other devices on your Wi-Fi can open `http://<your-ip>:5173` and join your room.
 
-Production: `npm run build && npm start` (server serves `dist/` on port 3001, or `PORT`).
-Requires Node 20+. Tests / typecheck: `npm test`, `npm run typecheck`.
+Open http://localhost:5173. Without a database configuration, online rooms and match history are local to one process. This is development mode only. With both `ROOM_TABLE` and `MATCH_TABLE` configured, active state and results use DynamoDB.
 
-## Structure
+## Test distribution without paying for AWS
+
+Start DynamoDB Local in Docker, create its disposable tables, and run the automated two-server crash/recovery test:
+
+```sh
+docker compose up -d ddb
+npm run test:distributed
+docker compose down -v
 ```
-shared/   config.ts (ALL rules)  engine.ts (pure reducer)  ai.ts  board.ts (board geometry)  types.ts
-server/   index.ts  Socket.IO rooms, turn authority, reconnect, bot-takeover, match history (JSON)
-client/   src/App.tsx (screens)  Game.tsx  Board.tsx  Online.tsx  hooks.ts  sfx.ts  styles.css
-tests/    engine.test.ts
-```
-## Notes
-- Online: room codes, host start, server-validated actions, seat tokens in localStorage for reconnection;
-  if a player is offline on their turn the computer plays for them until they return.
-- Match history is stored in `server/data/matches.json` (`GET /api/matches`). Swap `saveMatch` for PostgreSQL/Supabase when needed.
-- Styling is hand-written CSS and animations are CSS-based (no Tailwind / Framer Motion dependency).
 
-## Rules summary
-Powers: Lightning (20) · Shield (15, per token) · Attack (25) · Double Dice (30) · Teleport (40) · Energy Restore (free, 2 uses) · Extra Turn (35).
-Energy: +5 per turn, +10 per capture, +15 energy tile, +10 token home, streak and comeback bonuses. All values in `shared/config.ts`.
-Game phases (FSM): roll → pick (Double Dice) → move → act → end → next player; powers allowed any time on your turn.
-Not included: Tailwind/Framer Motion (CSS used instead), PostgreSQL/Supabase (JSON match history), Playwright tests.
+For a manual two-container browser demo:
+
+```sh
+docker compose up -d ddb
+npm run db:local
+docker compose --profile demo up -d --build app-a app-b
+```
+
+Open http://localhost:3001 and http://localhost:3002 in separate tabs. Create a room on A, join from B, start a game, and make a move. Stop A and confirm B is still functioning. To resume the original player automatically in a browser, use a real single-host load balancer or run the integration test, which explicitly reconnects the original seat token on server B; the two ports intentionally have separate browser storage origins. Restart `app-a` to recover the original tab with the same room state. Run `docker compose --profile demo down -v` to clear the disposable database.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` | Vite + Node development |
+| `npm run typecheck` | TypeScript check |
+| `npm test` | Game, repository contract and match tests |
+| `npm run build` | Production client bundle |
+| `npm start` | Production Node server (serves dist) |
+| `npm run test:distributed` | Two independent Node servers + real local DynamoDB; crash and rejoin |
+| `npm run load:games -- http://localhost:3001 5 20` | Bounded game-action benchmark on own local app |
+| `docker build -t ludoverse:local .` | Container build |
+
+## Game rules and transport
+
+Powers: Lightning (20), Shield (15 per token), Attack (25), Double Dice (30), Teleport (40), Restore (free twice), Extra Turn (35). Rule configuration is in `shared/config.ts`; dice are server-generated using a secure random source online. The existing Power Board experience is retained. Separate classic-only mode, account-based ranked matches, tournaments and difficulty selection are not implemented.
+
+WebSocket-only Socket.IO uses a same-origin proxy in development and same-origin production URLs. Connections are transient; a 256-bit seat token is kept in the tab's session storage and only its hash is stored in the database. Clients send their last known game revision; stale or duplicate actions are rejected. After reconnect, the server sends a full authoritative snapshot.
+
+## Cloud deployment
+
+```text
+Browser ── HTTP(S)/WebSocket ── ALB (two AZs)
+                               │
+                     EC2 mixed Auto Scaling group
+                        │               │
+                On-Demand base      Spot capacity
+                        └──────┬────────┘
+                               │
+                 DynamoDB active rooms + match history
+                 ECR immutable image; CloudWatch logs
+                 Terraform remote state; AWS Budgets
+```
+
+Default desired capacity is two (one On-Demand baseline, one Spot if available). No guarantee of uptime or a fixed Spot capacity. Public exposure requires an issued ACM certificate; temporary HTTP mode is restricted to explicitly configured IPv4 /32 addresses. This is a portfolio/demo architecture, not a fully hardened commercial gaming service.
+
+The original ZIP included a duplicate nested project and unfinished UI prototypes. The nested duplicate (verified identical wherever its source files existed in the outer version) and Git history are not part of this clean release; prototype UI source is retained in `docs/ui-prototype` but not shipped in the live app or compiled.
+
+No AWS resources were provisioned during this upgrade.

@@ -127,6 +127,7 @@ export function attackable(o: Player): number {
 
 export function checkPower(g: GameState, power: PowerId, target?: string, token?: number): string | null {
   if (g.phase === 'over') return 'The game is over';
+  if (!Object.hasOwn(POWERS, power)) return 'Unknown power';
   const p = cur(g), def = POWERS[power];
   if (p.powersUsed >= CONFIG.maxPowersPerTurn) return `Max ${CONFIG.maxPowersPerTurn} powers per turn`;
   if (p.energy < def.cost) return `Not enough energy (need ${def.cost})`;

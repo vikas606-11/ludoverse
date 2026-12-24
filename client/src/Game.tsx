@@ -128,7 +128,7 @@ export function GameView({ ctl, onHome, onRestart, onNew }: { ctl: Controller; o
     const t = setTimeout(() => ctl.dispatch(aiAction(real)), 250);
     return () => clearTimeout(t);
   }, [real, busy]); // eslint-disable-line react-hooks/exhaustive-deps
-  const canAct = !busy && g.phase !== 'over' && (seat === null ? !me.isAI : me.id === seat);
+  const canAct = !ctl.paused && !busy && g.phase !== 'over' && (seat === null ? !me.isAI : me.id === seat);
   const opps = g.players.filter((p) => p.id !== me.id);
   const tokenPick = picking && POWERS[picking].token ? validTokens(g, picking) : null;
   const movable = canAct ? (tokenPick ?? (g.phase === 'move' ? legalTokens(g) : [])) : [];

@@ -1,0 +1,48 @@
+name: Publish release image
+# Explicitly triggered, protected release. Infrastructure rollout remains Terraform-driven.
+on:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+concurrency: publish-release
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'ludoverse' }}
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci && npm run typecheck && npm test && npm run build
+      - run: npm audit --audit-level=high
+      - name: Build and smoke test
+        run: |
+          docker build --platform linux/amd64 -t ludoverse:release .
+          docker run -d --name ludo-release -p 127.0.0.1:3001:3001 ludoverse:release
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:3001/health; then exit 0; fi
+            sleep 1
+          done
+          docker logs ludo-release
+          exit 1
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Push immutable release
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          TAG="${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:$TAG"
+          docker tag ludoverse:release "$IMAGE"
+          docker push "$IMAGE"
+          echo "Release tag: $TAG" >> "$GITHUB_STEP_SUMMARY"
+          echo "Set image_tag to this value in terraform/environments/prod/release.auto.tfvars, then review and apply a Terraform plan." >> "$GITHUB_STEP_SUMMARY"

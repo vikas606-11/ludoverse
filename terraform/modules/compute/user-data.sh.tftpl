@@ -1,0 +1,29 @@
+#!/bin/bash
+set -euo pipefail
+exec > >(tee /var/log/user-data.log) 2>&1
+
+dnf install -y docker
+systemctl enable --now docker
+
+# The image may not be pushed yet on the very first apply, so retry for ~20 minutes.
+pulled=false
+for i in $(seq 1 30); do
+  aws ecr get-login-password --region ${region} | docker login --username AWS --password-stdin ${registry} \
+    && docker pull ${image} && { pulled=true; break; }
+  echo "image not available yet (attempt $i), retrying in 20s"
+  sleep 20
+done
+$pulled || { echo "Image pull failed"; exit 1; }
+
+docker run -d --name app --restart always \
+  -p ${app_port}:${app_port} \
+  -e PORT=${app_port} \
+  -e AWS_REGION=${region} \
+  -e MATCH_TABLE=${table} \
+  -e ROOM_TABLE=${room_table} \
+  -e ALLOWED_ORIGIN="${allowed_origin}" \
+  --log-driver awslogs \
+  --log-opt awslogs-region=${region} \
+  --log-opt awslogs-group=${log_group} \
+  --log-opt tag={{.ID}} \
+  ${image}

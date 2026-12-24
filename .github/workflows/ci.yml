@@ -1,0 +1,57 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm audit --audit-level=high
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Start disposable DynamoDB Local
+        run: |
+          docker compose up -d ddb
+          for i in $(seq 1 45); do
+            if curl -s --max-time 2 http://localhost:8000 >/dev/null; then exit 0; fi
+            sleep 1
+          done
+          docker compose logs
+          exit 1
+      - run: npm run test:distributed
+      - name: Docker runtime smoke test
+        run: |
+          docker build -t ludoverse:ci .
+          docker run -d --name ludo-ci -p 127.0.0.1:3001:3001 ludoverse:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:3001/health; then exit 0; fi
+            sleep 1
+          done
+          docker logs ludo-ci
+          exit 1
+      - name: Clean up
+        if: always()
+        run: |
+          docker rm -f ludo-ci || true
+          docker compose down -v
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: 1.10.5 }
+      - run: terraform fmt -check -recursive terraform
+      - name: Validate stacks without AWS credentials
+        run: |
+          for dir in terraform/bootstrap terraform/environments/prod; do
+            terraform -chdir=$dir init -backend=false -input=false
+            terraform -chdir=$dir validate
+          done
