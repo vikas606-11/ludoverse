@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { CONFIG, COLORS, COLOR_HEX, POWERS, TOKEN_ICON } from '../../shared/config';
 import type { ColorId, PlayerSetup } from '../../shared/types';
 import { GameView } from './Game';
-import { useLocalGame } from './hooks';
+import { useLocalGame, SESSION_KEY } from './hooks';
 import { Online } from './Online';
 
 type Screen = { name: 'landing' | 'howto' | 'rules' | 'setup' | 'online' } | { name: 'game'; setups: PlayerSetup[]; run: number };
@@ -17,7 +17,7 @@ function Landing({ go }: { go: (s: Screen) => void }) {
     <div className="screen center-screen landing">
       <div className="logo">LudoVerse</div>
       <div className="tagline">The Power Board</div>
-      <p className="sub">Ludo dice. Snakes &amp; ladders. Energy, shields, lightning and betrayal.</p>
+      <p className="sub">Strategic Ludo with energy, shields, lightning and online battles.</p>
       <div className="menu">
         <button className="glow big" onClick={() => go({ name: 'setup' })}>▶ Play now</button>
         <button className="ghost big" onClick={() => go({ name: 'howto' })}>How to play</button>
@@ -96,7 +96,7 @@ function Setup({ go }: { go: (s: Screen) => void }) {
 }
 
 export function App() {
-  const [screen, go] = useState<Screen>({ name: 'landing' });
+  const [screen, go] = useState<Screen>(() => ({ name: sessionStorage.getItem(SESSION_KEY) ? 'online' : 'landing' }));
   switch (screen.name) {
     case 'landing': return <Landing go={go} />;
     case 'howto': case 'rules': return <Info kind={screen.name} go={go} />;

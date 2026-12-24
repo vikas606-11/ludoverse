@@ -1,0 +1,2 @@
+# Archived UI sketches (not part of the app)
+These incomplete source drafts were present alongside the functioning client in the original upload. They reference unresolved aliases, Tailwind styles and features that were not connected to the actual game. They're preserved for reference only, outside the application typecheck/build and runtime. The released frontend is client/src/App.tsx, Board.tsx, Game.tsx, Online.tsx and styles.css. Do not claim the prototype features as implemented.

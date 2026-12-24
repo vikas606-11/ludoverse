@@ -1,0 +1,4 @@
+region       = "ap-south-1"
+budget_email = "you@example.com"
+# desired_capacity = 2
+# on_demand_base_capacity = 1
