@@ -1,32 +1,66 @@
 # LudoVerse 2.0 — Validation report
-**Date:** 24 December 2026  
-**Scope:** static analysis, clean dependency install, application tests, actual local DynamoDB integration, small paced load test, production-dependency startup, Terraform formatting. No paid cloud resources were provisioned.
 
-## Verified results
+**Local validation:** 24 December 2026  
+**AWS demo validation:** 25 December 2026 (Mumbai, ap-south-1)  
+**Released source:** [16ca934](https://github.com/vikas606-11/ludoverse/commit/16ca934544b2a16b2cd777ace7d1908add39481f)  
+**Image tag:** `16ca934544b2-51631507444-3`
+
+Results below are a dated record. They are not continuous monitoring, proof of a production SLA or a guarantee of future Spot capacity.
+
+## 1. Release and infrastructure validation
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| TypeScript typecheck, Vitest, Vite production build | PASS — 48 tests in 5 test files | [Successful release workflow](https://github.com/vikas606-11/ludoverse/actions/runs/51631507444) and test summary |
+| Dependency audit | PASS at high severity threshold | Release job; this is not a security certification |
+| Docker image build/runtime smoke test | PASS | GitHub Actions runner; no local Docker required |
+| OIDC authentication and ECR push | PASS | Release job after exact immutable subject correction |
+| Terraform schema checks | PASS | CI on [PR #2](https://github.com/vikas606-11/ludoverse/pull/2) |
+| Terraform plan and apply | PASS | Existing ECR refreshed; reviewed full plan had 24 additions, no changes or deletions; deployment confirmed through AWS |
+| Hosted browser gameplay | Operator-confirmed gameplay on hosted demo | Scope of gameplay test not independently recorded |
+
+The first publish attempts failed with missing modules from disconnected UI duplicates, then an OIDC trust mismatch. The duplicated sketches were removed from the compiled tree; the archived prototypes remain in `docs/ui-prototype`. The corrected role kept an ECR-only policy and matched the production environment's immutable repository identity. The final workflow completed successfully.
+
+## 2. Live AWS deployment evidence
+
+| Component | Observed result on 25 December |
+| --- | --- |
+| ALB | Active, internet-facing, HTTP listener on port 80, forwards to application port 3001 |
+| Target group | 2 / 2 healthy; health check path `/health`, expected HTTP 200 |
+| Auto Scaling group | Min 2, desired 2, max 3; both instances InService and Healthy |
+| On-Demand EC2 | 1 × `t3.small` in ap-south-1a, running, status checks passed |
+| Spot EC2 | 1 × `t3.small` in ap-south-1b, running, status checks passed; active fulfilled Spot request |
+| DynamoDB | `ludoverse-prod-rooms` and `ludoverse-prod-matches` ACTIVE, pay-per-request |
+| CloudWatch Logs | Two application streams; startup and metrics with `dependencyReady: true` and no sync errors in the observed pre-game log window |
+| Access | ALB HTTP restricted to operator-approved IPv4 /32; no public unrestricted access |
+
+AWS control-plane checks used DescribeLoadBalancers, DescribeListeners, DescribeTargetHealth, DescribeAutoScalingGroups, DescribeInstances, DescribeInstanceStatus, DescribeTable and CloudWatch Logs queries. Read-only Systems Manager smoke commands independently checked both running containers and returned the exact released image tag.
+
+| Request (local HTTP on each live EC2 instance) | On-Demand | Spot |
+| --- | --- | --- |
+| `GET /` | 200, LudoVerse homepage HTML | 200, LudoVerse homepage HTML |
+| `GET /health` | 200, `status: ok`, `storage: dynamodb` | 200, `status: ok`, `storage: dynamodb` |
+| `GET /ready` | 200, `ready: true` | 200, `ready: true` |
+| Running container | Healthy | Healthy |
+
+External browser access could not be independently verified from outside the configured IP allowlist. The operator subsequently confirmed the game works and captured EC2 and Spot request screenshots. Full gameplay across separate servers, live instance-loss/reconnect, measured recovery time and cloud performance remain open tests. See the [screenshot checklist](screenshots/README.md).
+
+## 3. Earlier local validation (24 December)
 
 | Check | Result |
 | --- | --- |
-| TypeScript typecheck | PASS |
-| Vitest | PASS — 35 tests in 4 test files |
-| Vite production compilation | PASS |
-| npm audit after dependency updates | PASS — 0 known vulnerabilities reported by npm registry audit at time of test; not a guarantee of security |
-| Production-only npm install & Node start | PASS — /health, /ready and frontend responded |
-| Two independent Node servers against DynamoDB Local | PASS — room creation/join/start/action propagated across servers; invalid turn and stale revision rejected |
-| Abrupt game server termination (SIGKILL) | PASS — same seat token accepted on surviving server; exact last committed game and revision restored before any subsequent actions |
-| Winning transaction | PASS — game-over snapshot and exactly one completed match record persisted |
+| Vitest (earlier baseline, before restoring the full test set) | PASS — 35 tests in 4 files; superseded by 48 in 5 files |
+| Production-only dependency install and Node start | PASS — /health, /ready and frontend responded |
+| Two independent Node servers against DynamoDB Local | PASS — room creation/join/start/action propagated; invalid turn and stale revision rejected |
+| Abrupt game server termination (SIGKILL) | PASS — same seat token accepted on surviving server; last committed game and revision restored before subsequent actions |
+| Winning transaction | PASS — game-over snapshot and one completed match record persisted |
 | Vite development WebSocket proxy | PASS — connected and created room over same-origin dev proxy |
-| Shell syntax | PASS — bash -n on all shell scripts |
-| Terraform formatting | PASS — Terraform 1.10.5 fmt -check -recursive |
-| AWS provider installation | PASS — downloaded locked v5.100.0 provider |
-| Terraform validate | BLOCKED — this execution environment denies provider Unix socket creation, error "listen unix ... socket: operation not permitted". Validate in CI/your PC before deploying. |
-| Docker build/run and Docker Compose | NOT RUN — Docker executable/daemon unavailable. Production dependency smoke test approximated runtime; CI and guide include actual Docker checks. |
-| Browser end-to-end visual test | NOT RUN — only protocol/server and frontend build tested. Verify both browser modes manually. |
-| AWS plan/apply, Spot interruption and real cost | NOT RUN — no AWS deployment or credentials used. |
+| Terraform formatting | PASS — Terraform 1.10.5 fmt check |
+| Initial provider validation and Docker on local workstation | Initially blocked/unavailable; later CI validation and Docker smoke completed |
 
-The test harness started an actual DynamoDB Local v1.25.1 emulator with separate Node.js server processes. This verifies the application persistence contract and transaction against the emulator, **not** a live AWS regional availability guarantee.
+The integration harness used real DynamoDB Local v1.25.1 and independent Node.js processes, not AWS regional failure tests.
 
-### Local integration output
-```
+```text
 PASS cross-server room creation, start, action, authorization and stale-action rejection
 PASS abrupt server loss: reconnect on surviving server with exact committed state
 PASS winning room state and match history committed together
@@ -35,37 +69,29 @@ PASS same-origin Vite WebSocket proxy
 
 ### Small local benchmark
 
-One server, DynamoDB Local, five concurrent two-player rooms, 20 paced legal actions per room, local Node 24 process. This was one short run, not a capacity or latency guarantee.
+One server, DynamoDB Local, five concurrent two-player rooms, 20 paced legal actions per room.
 
 | Metric | Observed |
 | --- | ---: |
-| Rooms requested / workloads completed | 5 / 5 |
+| Room workloads completed/requested | 5 / 5 |
 | Accepted game actions | 100 |
 | Failed room workloads | 0 |
 | Elapsed | 5.08 s |
 | Median action acknowledgement | 22.1 ms |
 | p95 action acknowledgement | 53 ms |
 
-Acknowledgement includes server validation, write and return to sender; it does not measure remote peer polling delay, rendering, Internet network latency or completed matches. Do not present this as AWS performance or proof of high-scale capacity.
+Acknowledgement measured server validation, write and return to sender; it excluded remote peer polling delay, rendering and internet latency. This is not an AWS latency or capacity guarantee.
 
-## Original findings addressed
-- Fixed production tsx dependency issue and verified an installation without dev dependencies.
-- Resolved typecheck failures by retaining incomplete, disconnected UI sketches under docs/ui-prototype.
-- Replaced process-local authoritative online rooms with optional DynamoDB persistence and an optimistic-concurrency repository; memory fallback for local development.
-- Reject unknown powers and invalid action payloads before reducer execution; stale revisions, unauthorized turns, unexpected origins and stale seat bindings checked.
-- Added bounded local socket workload tooling, actual crash/rejoin integration test, CI smoke tests, and release dependency audit.
-- Immutable ECR tags, restricted guest/demo ingress, optional ACM HTTPS, least-privilege EC2 application data and ECR roles, ECR-only optional GitHub publisher, rolling refresh settings, S3 state lock and encryption, cost guidance.
-- Kept source assets and existing game rules, omitted older redundant nested project and Git history, preserved original archive.
+## 4. Remaining production gates
 
-## Release gates before a real AWS demonstration
-1. Run `npm ci`, `npm audit`, `npm run typecheck`, unit and distributed tests on your computer.
-2. Build and start the actual Docker image; test Docker Compose and real browser play on two local ports; inspect UI at mobile and desktop sizes.
-3. Run Terraform schema validation for both stacks (CI or local). Resolve any failure; do not bypass it.
-4. Review Terraform plan in intended AWS account, verify images, quotas and cost caps, then explicitly approve deployment.
-5. Record live cross-instance gameplay and actual interruption/reconnect and rolling release evidence. Confirm AWS target health and match data.
-6. Add broader observability/alerting, privacy controls, public-account authentication, WAF/abuse protection, backups and load tests before a broad public launch.
-7. Destroy the isolated demo resources and independently check Billing.
+- Run two-client hosted tests to establish cross-instance room propagation and reconnect behavior with recorded revisions.
+- Conduct a controlled Spot termination experiment with no real users, measuring disconnect/reconnect time, committed game-state recovery and replacement health.
+- Measure cloud load and costs with actual concurrent rooms and compare against a comparable On-Demand baseline. No AWS concurrency ceiling or percentage cost savings has been established.
+- Validate HTTPS/WSS on a domain; add abuse protection, account/privacy controls, backups, alarms and a recovery runbook before public launch.
+- Keep Terraform's actual deployment variables (image tag, max size, allowlist and OIDC subject) persisted in private local configuration, and verify costs. If tearing down, review a destroy plan and check billing afterward.
 
-## Mentor decision
+## 5. Evidence hygiene
 
-This is an upgraded and locally validated portfolio candidate. It is not truthful to assign 10/10 production readiness until the Docker, AWS, browser, operational and security gates above pass. The remaining work is proof and deployment validation, not adding technology for its own sake.
+Save sanitized screenshots per [this checklist](screenshots/README.md). Never commit live credentials, browser auth URLs, Terraform plans/state, private IP allowlists, AWS account IDs, ARNs, billing details or private player data. Do not label an AWS console screenshot as a load test or failover result unless the actual experiment was performed.
+
+The project is a deployed and verified portfolio demo. Its production resilience and scale claims must follow measured evidence, not assumed properties of cloud services.

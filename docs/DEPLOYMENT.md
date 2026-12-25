@@ -2,7 +2,20 @@
 
 **Audience:** Windows / PowerShell, beginner-friendly, with optional Git Bash automation.  
 **Goal:** deploy a recoverable multiplayer gaming demo using 1 On-Demand baseline instance + Spot capacity, not a single fragile Spot host.  
-**Warning:** no AWS resources were created by the project upgrade. Every AWS apply is a cost-bearing action. Read the validation report and complete the local tests before running it.
+**Status:** initial AWS demo deployed and verified on 25 December 2026. See [VALIDATION.md](VALIDATION.md) for the recorded evidence. Every AWS apply can create chargeable resources; review your own configuration and cost before applying.
+
+## Quick path — GitHub Actions + Terraform, no local Docker
+
+This is the path used for the first hosted deployment. GitHub Actions builds and publishes the Docker image on its runner; EC2 pulls it at launch. Docker Desktop is **not required** on your Windows computer.
+
+1. Clone/pull the repository on `main` and authenticate to AWS as an authorized non-root user/role (section 2).
+2. Bootstrap the encrypted S3 remote state and exact-repository GitHub OIDC publisher (section 6). If already created, preserve its original local Terraform state; do not recreate it.
+3. Initialize the production backend, set the real operator public IPv4 /32 and ASG settings (section 7), and create ECR only on the first deployment (section 8).
+4. GitHub → Actions → **Publish release image** → Run workflow on `main`. Use the configured production environment, review the passing tests and copy the immutable release tag (section 9).
+5. Persist the tag in `terraform/environments/prod/release.auto.tfvars`. Review a full plan and apply it (section 10).
+6. Get the URL from Terraform output, verify target health, Spot/On-Demand purchase options and app readiness (section 11). HTTP access remains restricted to your approved IP.
+
+For an already-running stack, do not repeat bootstrap or ECR creation. A doc-only commit does not deploy a new app image; the release publisher must be dispatched explicitly. The initial validated image was `16ca934544b2-51631507444-3` (historical release, not a permanent default).
 
 ## 1. Understand the architecture
 
@@ -26,7 +39,7 @@ Spot is discounted spare compute capacity that can be interrupted. The On-Demand
 Install from official sources:
 - Node.js 24 LTS: https://nodejs.org/en/download
 - Git for Windows: https://git-scm.com/download/win
-- Docker Desktop (start it; Linux containers/WSL 2): https://docs.docker.com/desktop/setup/install/windows-install/
+- Docker Desktop (optional, only for local Docker/Compose tests or local image publishing; GitHub Actions alternative in section 9): https://docs.docker.com/desktop/setup/install/windows-install/
 - AWS CLI v2: https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html
 - Terraform 1.10.5 or compatible newer 1.x: https://developer.hashicorp.com/terraform/install
   (the stacks lock the AWS provider at v5.100.0; don't blindly upgrade provider versions).
@@ -35,16 +48,15 @@ Open a **new PowerShell window** after installation:
 ```powershell
 node --version
 npm --version
-docker --version
-docker compose version
 aws --version
 terraform version
 git --version
 ```
 
-Extract the upgraded archive into a new directory, preserve your original ZIP, then `cd` into the directory containing package.json. Example:
+Clone the repository (or pull main in your existing working copy), then enter the directory containing package.json. Example:
 ```powershell
-cd C:\Projects\ludoverse
+git clone https://github.com/vikas606-11/ludoverse.git
+cd ludoverse
 Get-ChildItem
 ```
 
@@ -56,7 +68,19 @@ $env:AWS_PROFILE = "ludoverse"
 $env:AWS_REGION = "ap-south-1"
 aws sts get-caller-identity
 ```
-Use your organization's approved AWS authentication if SSO is unavailable. The provisioning role must be permitted to manage S3 state, VPC, ALB, EC2, Auto Scaling (including service-linked roles), IAM roles/pass-role, ECR, DynamoDB, CloudWatch, and Budgets. It is intentionally separate from the ECR-only GitHub publisher. Do not grant permanent AdministratorAccess to GitHub.
+If using AWS CLI browser login with an authorized non-root IAM user instead of SSO, the following Windows CMD flow was used for the first deployment. The credential-process profile lets Terraform's AWS SDK use the CLI's short-lived login credentials without copying or creating long-lived keys.
+
+```cmd
+aws configure set region ap-south-1 --profile ludoverse-admin
+aws login --profile ludoverse-admin
+aws configure set credential_process "aws configure export-credentials --profile ludoverse-admin --format process" --profile ludoverse-terraform
+aws configure set region ap-south-1 --profile ludoverse-terraform
+set AWS_PROFILE=ludoverse-terraform
+set AWS_REGION=ap-south-1
+aws sts get-caller-identity --query Arn --output text
+```
+
+For PowerShell use `$env:AWS_PROFILE = "ludoverse-terraform"` and `$env:AWS_REGION = "ap-south-1"` instead of `set`. Refresh the IAM login when expired. Use your organization's approved AWS authentication if neither option is available. Do not run the credential export command directly to print secrets into the terminal or share its output. The provisioning role must be permitted to manage S3 state, VPC, ALB, EC2, Auto Scaling (including service-linked roles), IAM roles/pass-role, ECR, DynamoDB, CloudWatch, and Budgets. It is intentionally separate from the ECR-only GitHub publisher. Do not grant permanent AdministratorAccess to GitHub.
 
 **Verify the account ID and region before every apply/destroy.** If your credentials are expired or you're in the wrong account, stop.
 
@@ -86,7 +110,7 @@ npm run dev
 ```
 Open http://localhost:5173. Play local multiplayer, vs computer, and online within one server. Stop it with Ctrl+C before container tests.
 
-DynamoDB Local (no paid cloud):
+Optional DynamoDB Local (no paid cloud; requires Docker locally, or use the GitHub CI job which runs the same integration tests):
 ```powershell
 docker compose up -d ddb
 docker compose ps
@@ -128,9 +152,15 @@ terraform -chdir=terraform/bootstrap validate
 terraform -chdir=terraform/environments/prod init -backend=false
 terraform -chdir=terraform/environments/prod validate
 ```
-The upgrade environment allowed formatting and provider installation but blocked the provider's Unix socket, so schema validation must pass on your PC/CI before proceeding.
+Schema validation passed in the repository CI before the hosted deployment. Re-run it on your own PC/CI before applying. If you used `init -backend=false` for validation, reinitialize the S3 backend in section 7 before planning.
 
 ## 6. Bootstrap remote state
+
+OIDC is off by default. For the recommended GitHub publishing path, set `github_repo` in the private `terraform/bootstrap/terraform.tfvars` **before planning/applying the bootstrap**, and retain that file with the original local state. The trust policy appends `:environment:production` to `repo:${var.github_repo}`.
+
+GitHub's default subject can contain immutable owner/repository IDs. For repositories using that format, use `github_repo = "OWNER@OWNER_ID/REPO@REPO_ID"`; repositories retaining the legacy subject may use `"OWNER/REPO"`. The value must match the exact issued subject, including the environment. For this repository's initial deployment the immutable subject was required. Verify the public owner and repository IDs through GitHub's repository metadata, never print an OIDC token. Do not wildcard the subject or expand the publisher's permissions to fix an authentication error. See [GitHub OIDC reference](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims).
+
+If an OIDC trust policy was corrected directly during troubleshooting (as it was in the first LudoVerse deployment), reconcile the original private bootstrap variables and inspect `terraform -chdir=terraform/bootstrap plan` before any future apply; otherwise Terraform could restore the old trust condition. Use `create_oidc_provider = false` if an existing provider is shared by the account rather than owned by this bootstrap. Do not change this flag for an already-managed provider merely to reconcile the subject.
 
 ```powershell
 terraform -chdir=terraform/bootstrap init
@@ -141,7 +171,7 @@ $StateBucket = terraform -chdir=terraform/bootstrap output -raw state_bucket
 $StateBucket
 ```
 
-Review before apply: the bucket is encrypted, versioned, blocks public access and denies plaintext S3 requests. Keep the bootstrap local tfstate securely backed up and never commit it. If the bootstrap already exists, use its original state — don't create a new bucket with the same name. OIDC is off by default. Delete the bootstrap plan file afterwards:
+Review before apply: the bucket is encrypted, versioned, blocks public access and denies plaintext S3 requests. Keep the bootstrap local tfstate securely backed up and never commit it. If the bootstrap already exists, use its original state — don't create a new bucket with the same name. Delete the bootstrap plan file afterwards:
 ```powershell
 Remove-Item terraform/bootstrap/bootstrap.tfplan
 ```
@@ -149,7 +179,9 @@ Remove-Item terraform/bootstrap/bootstrap.tfplan
 ## 7. Configure main stack
 
 ```powershell
-Copy-Item terraform/environments/prod/terraform.tfvars.example terraform/environments/prod/terraform.tfvars
+if (!(Test-Path terraform/environments/prod/terraform.tfvars)) {
+  Copy-Item terraform/environments/prod/terraform.tfvars.example terraform/environments/prod/terraform.tfvars
+}
 notepad terraform/environments/prod/terraform.tfvars
 ```
 
@@ -163,13 +195,13 @@ allowed_cidrs = ["YOUR_PUBLIC_IPV4/32"]
 allow_http_demo = true
 min_size = 2
 desired_capacity = 2
-max_size = 4
+max_size = 3
 on_demand_base_capacity = 1
 ```
 
 Use a valid IPv4 string, not the placeholder or example address 203.0.113.10. You can find your public IPv4 through your ISP/router or a trusted IP-check service. A restricted HTTP demo uses plaintext: **use test-only names/data and do not send credentials or sensitive information**. For any broad public deployment configure HTTPS first (step 12); HTTP demo only allows /32s in Terraform.
 
-`desired_capacity=2` and `on_demand_base_capacity=1` means baseline one On-Demand and additional Spot capacity. Four x86 instance types offer several capacity pools. Capacity is not promised. `max_size=4` limits normal scaling, not transient extra launch capacity. Target tracking is CPU-based; it is only an initial policy. ASG desired capacity changes due to scaling are intentionally ignored by Terraform after creation. To change desired capacity deliberately, use AWS Auto Scaling within the min/max bounds.
+`desired_capacity=2` and `on_demand_base_capacity=1` means baseline one On-Demand and additional Spot capacity. Four x86 instance types offer several capacity pools. Capacity is not promised. The first deployment used `max_size=3` to fit its 5-vCPU Spot quota in Mumbai (two 2-vCPU Spot instances above the base at ordinary maximum capacity). Recheck your quotas before choosing a larger maximum. Max size limits normal scaling, not transient replacement capacity. Target tracking is CPU-based; it is only an initial policy. ASG desired capacity changes due to scaling are intentionally ignored by Terraform after creation. To change desired capacity deliberately, use AWS Auto Scaling within the min/max bounds.
 
 Initialize remote backend:
 ```powershell
@@ -190,6 +222,22 @@ terraform -chdir=terraform/environments/prod apply ecr.tfplan
 Check ECR in the AWS console. Terraform creates an immutable repository (default name ludoverse). It also enables scan-on-push; review scanning results. ECR retains tagged release images for rollback; remove obsolete tags deliberately after verifying none are in use.
 
 ## 9. Build, smoke-test and publish an immutable image
+
+### A. Recommended: GitHub Actions (no local Docker)
+
+- Configure GitHub environment `production`, restrict deployment to `main`, and use required reviewers where supported. Add `AWS_DEPLOY_ROLE_ARN` as a repository/environment Actions secret from the bootstrap `github_role_arn` output. Set `AWS_REGION` and `ECR_REPOSITORY` Actions variables if non-default.
+- On GitHub, open Actions → **Publish release image** → Run workflow on `main`. It checks dependencies/typecheck/tests, builds the frontend, audits dependencies, builds the linux/amd64 container, tests /health, assumes the scoped role with OIDC, then pushes the immutable tag to ECR.
+- Wait for the workflow to pass. Copy the **Release tag** from its job summary, then persist it locally:
+
+```powershell
+$Tag = "REPLACE_WITH_SUCCESSFUL_RELEASE_TAG"
+aws ecr describe-images --repository-name ludoverse --image-ids imageTag=$Tag --region ap-south-1
+Set-Content -Encoding ascii terraform/environments/prod/release.auto.tfvars ('image_tag = "' + $Tag + '"')
+```
+
+For this first deployment, the [successful release run](https://github.com/vikas606-11/ludoverse/actions/runs/51631507444) published `16ca934544b2-51631507444-3`. Never use `latest` or an unverified tag. If the OIDC step fails with `sts:AssumeRoleWithWebIdentity`, inspect the exact trust subject and production environment as explained in section 6; do not grant administrator access.
+
+### B. Alternative: local Docker (only if installed)
 
 ```powershell
 $Repo = aws ecr describe-repositories --repository-names ludoverse --region ap-south-1 --query "repositories[0].repositoryUri" --output text
@@ -232,6 +280,8 @@ Terraform's ASG configuration intentionally doesn't wait for all instances to be
 
 ## 11. Verify and troubleshoot
 
+The initial hosted demo passed both EC2 status checks and the ALB's two target health checks, and internal HTTP tests on both instances. See [VALIDATION.md](VALIDATION.md) for the dated results. The following commands verify your current deployment, not just the historical snapshot.
+
 ```powershell
 $ASG = terraform -chdir=terraform/environments/prod output -raw asg_name
 $TG = terraform -chdir=terraform/environments/prod output -raw target_group_arn
@@ -246,6 +296,14 @@ Invoke-RestMethod "$URL/api/matches"
 aws logs tail $LogGroup --since 10m --region ap-south-1
 Start-Process $URL
 ```
+
+For Windows CMD, get the URL using `terraform -chdir=terraform/environments/prod output -raw alb_url` and open it from the approved network. Verify purchase options and instance types:
+
+```cmd
+aws ec2 describe-instances --filters "Name=tag:Name,Values=ludoverse-prod" "Name=instance-state-name,Values=running" --query "Reservations[].Instances[].[InstanceId,InstanceType,InstanceLifecycle,Placement.AvailabilityZone,State.Name]" --output table --region ap-south-1
+```
+
+An empty/None InstanceLifecycle indicates a regular On-Demand instance here; `spot` indicates Spot. The Spot Requests screen shows the request for that same Spot instance, not an extra EC2 server. Both healthy targets serve traffic simultaneously.
 
 Console: EC2 -> Auto Scaling Groups -> Instance management and Activity. Check EC2 Instance lifecycle (Spot or normal). ALB -> Target groups -> Targets: verify two healthy targets when capacity permits. CloudWatch -> Log groups -> /ludoverse-prod/app. DynamoDB -> Tables -> ludoverse-prod-rooms and ludoverse-prod-matches.
 
@@ -335,15 +393,11 @@ aws autoscaling cancel-instance-refresh --auto-scaling-group-name $ASG --region 
 ```
 Set release.auto.tfvars to the known-good immutable tag, plan and apply; monitor the new refresh and health. Rolling back can be unsafe for incompatible data schemas, so maintain backwards-compatible state or drain old games first. This is an operator-controlled rollback, not claimed automatic rollback.
 
-Optional GitHub Actions release publisher:
-- Push the clean source to your own repository, never commit .tfstate, .tfvars, keys or plan files.
-- Edit/apply bootstrap using `-var="github_repo=OWNER/REPO"` (set create_oidc_provider=false if the account already has that provider).
-- Create GitHub environment `production`; restrict to main and configure required reviewers where supported. Add its role ARN from `terraform -chdir=terraform/bootstrap output -raw github_role_arn` as secret AWS_DEPLOY_ROLE_ARN. Set AWS_REGION and ECR_REPOSITORY variables if non-default.
-- CI workflow runs tests, Docker smoke and credential-free Terraform validation. Manually dispatch Publish release image; it only pushes a scoped release image, and returns its immutable tag in the run summary. Apply the release in Terraform yourself. No broad AWS permissions on untrusted PR workflows.
+Use the GitHub Actions publisher in section 9 for future releases, save the new immutable tag and review a fresh Terraform plan. No broad AWS permissions on untrusted PR workflows. Never commit .tfstate, .tfvars, keys or saved plan files.
 
 ## 16. Destroy resources after your demo
 
-Save screenshots, measurements and any needed match records before destruction. This deletes game data and ECR images managed by the demo. Verify account/region and state:
+Save sanitized screenshots using [the evidence checklist](screenshots/README.md), measurements and any needed match records before destruction. This deletes game data and ECR images managed by the demo. Verify account/region and state:
 ```powershell
 aws sts get-caller-identity
 terraform -chdir=terraform/environments/prod state list
@@ -388,4 +442,4 @@ The deploy script prompts before the main cost-bearing apply. It builds an immut
 - DynamoDB transaction IAM permissions: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html
 - AWS Pricing Calculator: https://calculator.aws/
 
-**Mentor rule:** You have not finished when the ALB URL appears. You finish the deployment experiment when you prove a live game can recover from a failed compute instance, measure performance and cost, and safely destroy the environment.
+**Mentor rule:** The working AWS demo is a real milestone. The next experiments are live game recovery after Spot loss, measured cloud performance and cost, and safe teardown when the demo is no longer needed. Keep the distinction between deployment validation and production readiness.
