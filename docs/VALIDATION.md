@@ -1,6 +1,6 @@
 # LudoVerse 2.0 — Validation report
 
-**Local validation:** 24 December 2026  
+**Local validation:** 24–25 December 2026  
 **AWS demo validation:** 25 December 2026 (Mumbai, ap-south-1)  
 **Released source:** [16ca934](https://github.com/vikas606-11/ludoverse/commit/16ca934544b2a16b2cd777ace7d1908add39481f)  
 **Image tag:** `16ca934544b2-51631507444-3`
@@ -43,7 +43,7 @@ AWS control-plane checks used DescribeLoadBalancers, DescribeListeners, Describe
 | `GET /ready` | 200, `ready: true` | 200, `ready: true` |
 | Running container | Healthy | Healthy |
 
-External browser access could not be independently verified from outside the configured IP allowlist. The operator subsequently confirmed the game works and captured EC2 and Spot request screenshots. Full gameplay across separate servers, live instance-loss/reconnect, measured recovery time and cloud performance remain open tests. See the [screenshot checklist](screenshots/README.md).
+External browser access could not be independently verified from outside the configured IP allowlist. The operator subsequently confirmed the game works and captured EC2 and Spot request screenshots. Full gameplay across separate servers, live instance-loss/reconnect, measured recovery time and cloud performance remain open tests. See the [screenshot evidence gallery](screenshots/README.md).
 
 ## 3. Earlier local validation (24 December)
 
@@ -82,7 +82,37 @@ One server, DynamoDB Local, five concurrent two-player rooms, 20 paced legal act
 
 Acknowledgement measured server validation, write and return to sender; it excluded remote peer polling delay, rendering and internet latency. This is not an AWS latency or capacity guarantee.
 
-## 4. Remaining production gates
+## 4. Independent local retest (25 December)
+
+The released application source was typechecked, tested and built again independently. The production server was started with memory storage, and the local HTTP and WebSocket workload was exercised. These are local results, not live AWS capacity measurements.
+
+| Check | Result |
+| --- | --- |
+| TypeScript typecheck | PASS |
+| Vitest | PASS — 48 tests in 5 files |
+| Vite production build | PASS |
+| HTTP GET /, /health, /ready | 200 on each |
+| Production JS and CSS assets | 200 on both |
+| Health and readiness | `status: ok`, `storage: memory`, `ready: true` |
+| Local workload | 5 of 5 rooms completed; 100 accepted actions; 0 failed workloads |
+| Elapsed workload time | 4.71 s |
+| Action acknowledgement p50 | 2.9 ms |
+| Action acknowledgement p95 | 34.2 ms |
+
+The workload command (against a locally running production server on port 3197) was:
+
+```bash
+npm run typecheck
+npm test
+npm run build
+npm run load:games -- http://127.0.0.1:3197 5 20
+```
+
+Acknowledgement timing is not end-to-end browser, internet or DynamoDB latency. The independent external browser could not access the hosted URL; local browser automation was also unavailable because the browser executable was missing. AWS connector access required reauthentication, so a fresh cloud control-plane check was not completed during this retest. The previously observed AWS results above remain a dated record.
+
+The [successful documentation CI](https://github.com/vikas606-11/ludoverse/actions/runs/51749286732) separately confirmed both application and Terraform jobs passed. The [evidence gallery](screenshots/README.md) includes actual release and CI captures plus sanitized operator EC2 and Spot captures.
+
+## 5. Remaining production gates
 
 - Run two-client hosted tests to establish cross-instance room propagation and reconnect behavior with recorded revisions.
 - Conduct a controlled Spot termination experiment with no real users, measuring disconnect/reconnect time, committed game-state recovery and replacement health.
@@ -90,8 +120,8 @@ Acknowledgement measured server validation, write and return to sender; it exclu
 - Validate HTTPS/WSS on a domain; add abuse protection, account/privacy controls, backups, alarms and a recovery runbook before public launch.
 - Keep Terraform's actual deployment variables (image tag, max size, allowlist and OIDC subject) persisted in private local configuration, and verify costs. If tearing down, review a destroy plan and check billing afterward.
 
-## 5. Evidence hygiene
+## 6. Evidence hygiene
 
-Save sanitized screenshots per [this checklist](screenshots/README.md). Never commit live credentials, browser auth URLs, Terraform plans/state, private IP allowlists, AWS account IDs, ARNs, billing details or private player data. Do not label an AWS console screenshot as a load test or failover result unless the actual experiment was performed.
+Save sanitized screenshots per [the evidence gallery and checklist](screenshots/README.md). Never commit live credentials, browser auth URLs, Terraform plans/state, private IP allowlists, AWS account IDs, ARNs, billing details or private player data. Do not label an AWS console screenshot as a load test or failover result unless the actual experiment was performed.
 
 The project is a deployed and verified portfolio demo. Its production resilience and scale claims must follow measured evidence, not assumed properties of cloud services.
